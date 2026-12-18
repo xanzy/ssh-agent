@@ -39,15 +39,13 @@ const (
 	openSSHAgentPipe = pipe + "openssh-ssh-agent"
 )
 
-// Available returns true if Pageant is running.
+// Available returns true if Pageant is running, or if a connection can be
+// made to either the agent in SSH_AUTH_SOCK or the Windows native SSH agent.
 func Available() bool {
 	if pageantWindow() != 0 {
 		return true
 	}
-	if sshAuthSock := os.Getenv("SSH_AUTH_SOCK"); sshAuthSock != "" {
-		return true
-	}
-	conn, err := winio.DialPipe(openSSHAgentPipe, nil)
+	conn, err := dialAgent()
 	if err != nil {
 		return false
 	}
@@ -55,28 +53,17 @@ func Available() bool {
 	return true
 }
 
-// New returns a new agent.Agent and the (custom) connection it uses
-// to communicate with a running pagent.exe instance (see README.md).
+// New returns a new agent.Agent and the connection it uses. The connection
+// is nil when using Pageant, otherwise the caller is responsible for closing it.
+//
+// Agents are tried in this order: a running pageant.exe instance (see README.md),
+// the unix socket or named pipe in SSH_AUTH_SOCK, the Windows native SSH agent.
 func New() (agent.Agent, net.Conn, error) {
 	if pageantWindow() != 0 {
 		return agent.NewClient(&conn{}), nil, nil
 	}
 
-	sshAgentPipe := openSSHAgentPipe
-	if sshAuthSock := os.Getenv("SSH_AUTH_SOCK"); sshAuthSock != "" {
-		conn, err := net.Dial("unix", sshAuthSock)
-		if err == nil {
-			return agent.NewClient(conn), conn, nil
-		}
-
-		if !strings.HasPrefix(sshAuthSock, pipe) {
-			sshAuthSock = pipe + sshAuthSock
-		}
-
-		sshAgentPipe = sshAuthSock
-	}
-
-	conn, err := winio.DialPipe(sshAgentPipe, nil)
+	conn, err := dialAgent()
 	if err != nil {
 		return nil, nil, errors.New(
 			"SSH agent requested, but could not detect Pageant or Windows native SSH agent",
@@ -84,6 +71,26 @@ func New() (agent.Agent, net.Conn, error) {
 	}
 
 	return agent.NewClient(conn), conn, nil
+}
+
+// dialAgent connects to the agent in SSH_AUTH_SOCK, falling back to the Windows
+// native SSH agent if SSH_AUTH_SOCK is not set or not usable. The latter is common
+// in Git Bash, MSYS and Cygwin shells, as their sockets are not real unix sockets.
+func dialAgent() (net.Conn, error) {
+	if sshAuthSock := os.Getenv("SSH_AUTH_SOCK"); sshAuthSock != "" {
+		if conn, err := net.Dial("unix", sshAuthSock); err == nil {
+			return conn, nil
+		}
+
+		if !strings.HasPrefix(sshAuthSock, pipe) {
+			sshAuthSock = pipe + sshAuthSock
+		}
+		if conn, err := winio.DialPipe(sshAuthSock, nil); err == nil {
+			return conn, nil
+		}
+	}
+
+	return winio.DialPipe(openSSHAgentPipe, nil)
 }
 
 type conn struct {
